@@ -36,6 +36,7 @@ android/.gradle/
 android/captures/
 android/key.properties
 *.jks
+*.p12
 *.keystore
 
 # iOS / macOS

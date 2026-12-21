@@ -1,7 +1,7 @@
 name: pve_control
 description: Cliente nativo multiplataforma para la gestión de clústeres y nodos Proxmox VE mediante la API REST oficial (/api2/json).
 publish_to: 'none'
-version: 1.1.0+2
+version: 1.1.1+3
 
 environment:
   sdk: '>=3.4.0 <4.0.0'
