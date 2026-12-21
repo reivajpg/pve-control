@@ -1,0 +1,101 @@
+name: Android Build & Test
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build_android:
+    name: Test, Analyze & Build Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.29.3'
+          channel: stable
+          cache: true
+
+      - name: Bootstrap missing Android Gradle wrapper and resources
+        run: |
+          if [ ! -f android/gradlew ]; then
+            TMP_DIR=$(mktemp -d)
+            flutter create --platforms=android --org com.miapp --project-name pve_control "$TMP_DIR/pve_control"
+            cp -rn "$TMP_DIR/pve_control/android/." android/
+            chmod +x android/gradlew
+            rm -rf "$TMP_DIR"
+          fi
+
+      - name: Generate Android launcher icons from SVG
+        run: |
+          if [ -f assets/icon/pve_control_icon.svg ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq librsvg2-bin
+            declare -A SIZES=(
+              ["mipmap-mdpi"]=48
+              ["mipmap-hdpi"]=72
+              ["mipmap-xhdpi"]=96
+              ["mipmap-xxhdpi"]=144
+              ["mipmap-xxxhdpi"]=192
+            )
+            for dir in "${!SIZES[@]}"; do
+              mkdir -p "android/app/src/main/res/$dir"
+              rsvg-convert -w "${SIZES[$dir]}" -h "${SIZES[$dir]}" \
+                assets/icon/pve_control_icon.svg \
+                -o "android/app/src/main/res/$dir/ic_launcher.png"
+            done
+          fi
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Static analysis
+        run: flutter analyze --no-fatal-infos
+
+      - name: Run unit tests
+        run: flutter test
+
+      - name: Build universal Release APK
+        run: flutter build apk --release
+
+      - name: Build ARM64 Release APK
+        run: flutter build apk --release --split-per-abi --target-platform android-arm64
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pve-control-android-apks
+          retention-days: 30
+          path: |
+            build/app/outputs/flutter-apk/app-release.apk
+            build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+
+      - name: Create GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            build/app/outputs/flutter-apk/app-release.apk
+            build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
