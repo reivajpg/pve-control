@@ -1,8 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/widgets/metric_bar.dart';
+import '../../storage/presentation/storage_list_page.dart';
+import '../../terminal/data/termproxy_service.dart';
+import '../../terminal/presentation/terminal_page.dart';
 import '../models/cluster_models.dart';
 import '../providers/cluster_providers.dart';
 
@@ -49,7 +53,8 @@ class _NodeDetailPageState extends ConsumerState<NodeDetailPage> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Comando "$command" enviado al nodo ${widget.nodeName}.'),
+          content:
+              Text('Comando "$command" enviado al nodo ${widget.nodeName}.'),
         ),
       );
     } catch (e) {
@@ -71,6 +76,17 @@ class _NodeDetailPageState extends ConsumerState<NodeDetailPage> {
       appBar: AppBar(
         title: Text('Nodo ${widget.nodeName}'),
         actions: [
+          IconButton(
+            tooltip: 'Terminal',
+            icon: const Icon(Icons.terminal_rounded),
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => TerminalPage(
+                  target: TerminalTarget.node(node: widget.nodeName),
+                ),
+              ),
+            ),
+          ),
           PopupMenuButton<String>(
             onSelected: _confirmPowerCommand,
             itemBuilder: (_) => const [
@@ -107,45 +123,101 @@ class _NodeDetailPageState extends ConsumerState<NodeDetailPage> {
           data: (status) => ListView(
             padding: const EdgeInsets.all(16),
             children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: () => Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => TerminalPage(
+                            target: TerminalTarget.node(node: widget.nodeName),
+                          ),
+                        ),
+                      ),
+                      icon: const Icon(Icons.terminal_rounded),
+                      label: const Text('Consola Shell'),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: () => Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => Scaffold(
+                            appBar: AppBar(
+                              title: Text('Storage • ${widget.nodeName}'),
+                            ),
+                            body: StorageListPage(filterNode: widget.nodeName),
+                          ),
+                        ),
+                      ),
+                      icon: const Icon(Icons.storage_rounded),
+                      label: const Text('Almacenamiento'),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
               Card(
                 child: Padding(
                   padding: const EdgeInsets.all(16),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        'Recursos actuales',
-                        style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                              fontWeight: FontWeight.w600,
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceAround,
+                        children: [
+                          Expanded(
+                            child: CircularMetricGauge(
+                              label: 'CPU',
+                              valueText: PveFormatters.percent(
+                                status.cpuUsage,
+                                decimals: 0,
+                              ),
+                              subtitle: '${status.cpuThreads} hilos',
+                              ratio: status.cpuUsage,
+                              color: AppTheme.brandAccent,
                             ),
-                      ),
-                      const SizedBox(height: 12),
-                      MetricProgressBar(
-                        label: 'CPU (${status.cpuThreads} hilos)',
-                        trailing: PveFormatters.percent(status.cpuUsage),
-                        ratio: status.cpuUsage,
-                      ),
-                      const SizedBox(height: 10),
-                      MetricProgressBar(
-                        label: 'Memoria RAM',
-                        trailing:
-                            '${PveFormatters.bytes(status.memUsed)} / ${PveFormatters.bytes(status.memTotal)}',
-                        ratio: status.memRatio,
-                      ),
-                      const SizedBox(height: 10),
-                      MetricProgressBar(
-                        label: 'Disco raíz (/)',
-                        trailing:
-                            '${PveFormatters.bytes(status.rootfsUsed)} / ${PveFormatters.bytes(status.rootfsTotal)}',
-                        ratio: status.rootfsRatio,
+                          ),
+                          Expanded(
+                            child: CircularMetricGauge(
+                              label: 'RAM',
+                              valueText: PveFormatters.percent(
+                                status.memRatio,
+                                decimals: 0,
+                              ),
+                              subtitle: PveFormatters.bytes(
+                                status.memUsed,
+                                decimals: 0,
+                              ),
+                              ratio: status.memRatio,
+                              color: AppTheme.brandSecondary,
+                            ),
+                          ),
+                          Expanded(
+                            child: CircularMetricGauge(
+                              label: 'Raíz /',
+                              valueText: PveFormatters.percent(
+                                status.rootfsRatio,
+                                decimals: 0,
+                              ),
+                              subtitle: PveFormatters.bytes(
+                                status.rootfsUsed,
+                                decimals: 0,
+                              ),
+                              ratio: status.rootfsRatio,
+                            ),
+                          ),
+                        ],
                       ),
                       if (status.swapTotal > 0) ...[
-                        const SizedBox(height: 10),
+                        const SizedBox(height: 16),
                         MetricProgressBar(
                           label: 'Swap',
                           trailing:
                               '${PveFormatters.bytes(status.swapUsed)} / ${PveFormatters.bytes(status.swapTotal)}',
                           ratio: status.swapRatio,
+                          compact: true,
                         ),
                       ],
                     ],
@@ -159,20 +231,13 @@ class _NodeDetailPageState extends ConsumerState<NodeDetailPage> {
                 isLoading: rrdAsync.isLoading,
                 onTimeframeChanged: (tf) => setState(() => _timeframe = tf),
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 16),
+              const SectionHeader(title: 'Información del sistema'),
               Card(
                 child: Padding(
                   padding: const EdgeInsets.all(16),
                   child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        'Información del sistema',
-                        style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                              fontWeight: FontWeight.w600,
-                            ),
-                      ),
-                      const SizedBox(height: 12),
                       _InfoRow('CPU', status.cpuModel),
                       _InfoRow(
                         'Topología',
@@ -181,7 +246,9 @@ class _NodeDetailPageState extends ConsumerState<NodeDetailPage> {
                       _InfoRow('Uptime', PveFormatters.uptime(status.uptime)),
                       _InfoRow(
                         'Load Average',
-                        status.loadAvg.map((e) => e.toStringAsFixed(2)).join(', '),
+                        status.loadAvg
+                            .map((e) => e.toStringAsFixed(2))
+                            .join(', '),
                       ),
                       _InfoRow('Proxmox VE', status.pveVersion),
                       _InfoRow('Kernel', status.kernelVersion),
@@ -211,7 +278,7 @@ class _InfoRow extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           SizedBox(
-            width: 110,
+            width: 108,
             child: Text(
               label,
               style: Theme.of(context).textTheme.bodySmall?.copyWith(

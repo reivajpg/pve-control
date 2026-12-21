@@ -5,6 +5,11 @@ import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/widgets/metric_bar.dart';
 import '../../cluster/models/cluster_models.dart';
+import '../../storage/models/storage_models.dart';
+import '../../storage/presentation/storage_content_page.dart';
+import '../../storage/providers/storage_providers.dart';
+import '../../terminal/data/termproxy_service.dart';
+import '../../terminal/presentation/terminal_page.dart';
 import '../models/guest_models.dart';
 import '../providers/guest_providers.dart';
 
@@ -27,10 +32,16 @@ class _GuestDetailPageState extends ConsumerState<GuestDetailPage> {
         vmid: widget.initialGuest.vmid,
       );
 
+  GuestVolumesQuery get _volumesQuery => (
+        node: widget.initialGuest.node,
+        vmid: widget.initialGuest.vmid,
+      );
+
   void _refreshAll() {
     ref.invalidate(guestStatusProvider(_id));
     ref.invalidate(guestConfigProvider(_id));
     ref.invalidate(guestSnapshotsProvider(_id));
+    ref.invalidate(guestVolumesProvider(_volumesQuery));
     ref.invalidate(guestListProvider);
     ref.invalidate(
       guestRrdDataProvider((
@@ -39,6 +50,21 @@ class _GuestDetailPageState extends ConsumerState<GuestDetailPage> {
         vmid: _id.vmid,
         timeframe: _timeframe,
       )),
+    );
+  }
+
+  void _openTerminal(GuestSummary guest) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => TerminalPage(
+          target: TerminalTarget.guest(
+            node: guest.node,
+            type: guest.type,
+            vmid: guest.vmid,
+            name: guest.name,
+          ),
+        ),
+      ),
     );
   }
 
@@ -95,6 +121,143 @@ class _GuestDetailPageState extends ConsumerState<GuestDetailPage> {
     }
   }
 
+  Future<void> _showCreateBackupDialog() async {
+    List<StorageSummary> storages;
+    try {
+      storages = await ref
+          .read(storageRepositoryProvider)
+          .getNodeStorages(_id.node);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('No se pudieron cargar almacenamientos: $e')),
+      );
+      return;
+    }
+
+    final backupPools =
+        storages.where((s) => s.active && s.supportsBackups).toList();
+    if (!mounted) return;
+    if (backupPools.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'No hay ningún almacenamiento activo con soporte de backups en este nodo.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    var selectedStorage = backupPools.first.storage;
+    var mode = 'snapshot';
+    var compress = 'zstd';
+    final notesCtrl = TextEditingController();
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('Crear backup ahora (vzdump)'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                DropdownButtonFormField<String>(
+                  value: selectedStorage,
+                  decoration:
+                      const InputDecoration(labelText: 'Almacenamiento destino'),
+                  items: backupPools
+                      .map(
+                        (s) => DropdownMenuItem(
+                          value: s.storage,
+                          child: Text(
+                            '${s.storage} (libre ${PveFormatters.bytes(s.avail, decimals: 0)})',
+                          ),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) {
+                    if (v != null) setDialogState(() => selectedStorage = v);
+                  },
+                ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  value: mode,
+                  decoration: const InputDecoration(labelText: 'Modo'),
+                  items: const [
+                    DropdownMenuItem(value: 'snapshot', child: Text('Snapshot')),
+                    DropdownMenuItem(value: 'suspend', child: Text('Suspend')),
+                    DropdownMenuItem(value: 'stop', child: Text('Stop')),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) setDialogState(() => mode = v);
+                  },
+                ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  value: compress,
+                  decoration: const InputDecoration(labelText: 'Compresión'),
+                  items: const [
+                    DropdownMenuItem(value: 'zstd', child: Text('ZSTD (rápido)')),
+                    DropdownMenuItem(value: 'gzip', child: Text('GZIP')),
+                    DropdownMenuItem(value: 'lzo', child: Text('LZO')),
+                    DropdownMenuItem(value: '0', child: Text('Sin compresión')),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) setDialogState(() => compress = v);
+                  },
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: notesCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Nota (opcional)',
+                    hintText: 'Ej. Backup manual móvil',
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancelar'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Iniciar backup'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (confirmed != true || !mounted) return;
+    try {
+      await ref.read(storageRepositoryProvider).runVzdumpBackup(
+            node: _id.node,
+            vmid: _id.vmid,
+            storage: selectedStorage,
+            mode: mode,
+            compress: compress,
+            notesTemplate: notesCtrl.text.trim(),
+          );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Backup iniciado en "$selectedStorage" ($mode).'),
+        ),
+      );
+      ref.invalidate(guestVolumesProvider(_volumesQuery));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Error al iniciar backup: $e')),
+      );
+    }
+  }
+
   Future<void> _showCreateSnapshotDialog() async {
     final nameCtrl = TextEditingController();
     final descCtrl = TextEditingController();
@@ -129,7 +292,8 @@ class _GuestDetailPageState extends ConsumerState<GuestDetailPage> {
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Incluir memoria RAM (vmstate)'),
                   value: includeRam,
-                  onChanged: (v) => setDialogState(() => includeRam = v ?? false),
+                  onChanged: (v) =>
+                      setDialogState(() => includeRam = v ?? false),
                 ),
               ],
             ],
@@ -172,7 +336,8 @@ class _GuestDetailPageState extends ConsumerState<GuestDetailPage> {
   }
 
   Future<void> _showEditComputeDialog(GuestConfig config) async {
-    final coresCtrl = TextEditingController(text: (config.cores ?? 1).toString());
+    final coresCtrl =
+        TextEditingController(text: (config.cores ?? 1).toString());
     final memCtrl =
         TextEditingController(text: (config.memoryMb ?? 1024).toString());
 
@@ -234,12 +399,12 @@ class _GuestDetailPageState extends ConsumerState<GuestDetailPage> {
     }
   }
 
-  Future<void> _showResizeDiskDialog(GuestHardwareItem disk) async {
+  Future<void> _showResizeDiskDialog(ParsedGuestDisk disk) async {
     final incCtrl = TextEditingController(text: '+5G');
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('Ampliar disco ${disk.label}'),
+        title: Text('Ampliar disco ${disk.key.toUpperCase()}'),
         content: TextField(
           controller: incCtrl,
           decoration: const InputDecoration(
@@ -270,9 +435,14 @@ class _GuestDetailPageState extends ConsumerState<GuestDetailPage> {
           );
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Disco ${disk.label} ampliado (${incCtrl.text.trim()}).')),
+        SnackBar(
+          content: Text(
+            'Disco ${disk.key.toUpperCase()} ampliado (${incCtrl.text.trim()}).',
+          ),
+        ),
       );
       ref.invalidate(guestConfigProvider(_id));
+      ref.invalidate(guestVolumesProvider(_volumesQuery));
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -287,7 +457,7 @@ class _GuestDetailPageState extends ConsumerState<GuestDetailPage> {
     final guest = statusAsync.valueOrNull ?? widget.initialGuest;
 
     return DefaultTabController(
-      length: 3,
+      length: 4,
       child: Scaffold(
         appBar: AppBar(
           title: Column(
@@ -296,27 +466,39 @@ class _GuestDetailPageState extends ConsumerState<GuestDetailPage> {
               Text(guest.name),
               Text(
                 '${guest.type.shortLabel} ${guest.vmid} • ${guest.node}',
-                style: Theme.of(context).textTheme.labelSmall,
+                style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
               ),
             ],
           ),
           actions: [
+            if (guest.isRunning && !guest.isTemplate)
+              IconButton(
+                tooltip: 'Terminal',
+                icon: const Icon(Icons.terminal_rounded),
+                onPressed: () => _openTerminal(guest),
+              ),
             IconButton(
-              icon: const Icon(Icons.refresh),
+              icon: const Icon(Icons.refresh_rounded),
               onPressed: _refreshAll,
             ),
           ],
           bottom: const TabBar(
+            isScrollable: true,
+            tabAlignment: TabAlignment.start,
             tabs: [
-              Tab(text: 'Resumen', icon: Icon(Icons.insights_rounded)),
-              Tab(text: 'Hardware', icon: Icon(Icons.memory_rounded)),
-              Tab(text: 'Snapshots', icon: Icon(Icons.history_rounded)),
+              Tab(text: 'Resumen', icon: Icon(Icons.insights_rounded, size: 18)),
+              Tab(text: 'Storage', icon: Icon(Icons.storage_rounded, size: 18)),
+              Tab(text: 'Hardware', icon: Icon(Icons.memory_rounded, size: 18)),
+              Tab(text: 'Snapshots', icon: Icon(Icons.history_rounded, size: 18)),
             ],
           ),
         ),
         body: TabBarView(
           children: [
             _buildSummaryTab(guest),
+            _buildStorageTab(guest),
             _buildHardwareTab(),
             _buildSnapshotsTab(),
           ],
@@ -348,6 +530,12 @@ class _GuestDetailPageState extends ConsumerState<GuestDetailPage> {
       ],
     ];
 
+    final statusColor = guest.isRunning
+        ? AppTheme.statusOnline
+        : guest.isPaused
+            ? AppTheme.statusWarning
+            : AppTheme.statusStopped;
+
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
@@ -359,27 +547,33 @@ class _GuestDetailPageState extends ConsumerState<GuestDetailPage> {
               children: [
                 Row(
                   children: [
-                    Icon(
-                      Icons.circle,
-                      size: 12,
-                      color: guest.isRunning
-                          ? AppTheme.statusOnline
-                          : guest.isPaused
-                              ? AppTheme.statusWarning
-                              : AppTheme.statusStopped,
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      guest.status.toUpperCase(),
-                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                            fontWeight: FontWeight.bold,
-                          ),
+                    StatusPill(
+                      label: guest.status.toUpperCase(),
+                      color: statusColor,
                     ),
                     const Spacer(),
-                    Text(PveFormatters.uptime(guest.uptime)),
+                    Text(
+                      PveFormatters.uptime(guest.uptime),
+                      style: Theme.of(context).textTheme.labelMedium,
+                    ),
                   ],
                 ),
                 const SizedBox(height: 14),
+                if (guest.isRunning && !guest.isTemplate) ...[
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton.icon(
+                      onPressed: () => _openTerminal(guest),
+                      icon: const Icon(Icons.terminal_rounded),
+                      label: Text(
+                        guest.type == GuestType.lxc
+                            ? 'Abrir Terminal (LXC Shell)'
+                            : 'Abrir Terminal (QEMU Serial)',
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                ],
                 if (guest.isTemplate)
                   const Text('Esta entrada es una plantilla (no iniciable).')
                 else
@@ -415,24 +609,38 @@ class _GuestDetailPageState extends ConsumerState<GuestDetailPage> {
             padding: const EdgeInsets.all(16),
             child: Column(
               children: [
-                MetricProgressBar(
-                  label: 'CPU (${guest.maxCpu} vCPU)',
-                  trailing: PveFormatters.percent(guest.cpu),
-                  ratio: guest.cpu,
-                ),
-                const SizedBox(height: 10),
-                MetricProgressBar(
-                  label: 'Memoria RAM',
-                  trailing:
-                      '${PveFormatters.bytes(guest.mem)} / ${PveFormatters.bytes(guest.maxMem)}',
-                  ratio: guest.memRatio,
-                ),
-                const SizedBox(height: 10),
-                MetricProgressBar(
-                  label: 'Almacenamiento',
-                  trailing:
-                      '${PveFormatters.bytes(guest.disk)} / ${PveFormatters.bytes(guest.maxDisk)}',
-                  ratio: guest.diskRatio,
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceAround,
+                  children: [
+                    Expanded(
+                      child: CircularMetricGauge(
+                        label: 'CPU',
+                        valueText: PveFormatters.percent(guest.cpu, decimals: 0),
+                        subtitle: '${guest.maxCpu} vCPU',
+                        ratio: guest.cpu,
+                        color: AppTheme.brandAccent,
+                      ),
+                    ),
+                    Expanded(
+                      child: CircularMetricGauge(
+                        label: 'RAM',
+                        valueText:
+                            PveFormatters.percent(guest.memRatio, decimals: 0),
+                        subtitle: PveFormatters.bytes(guest.mem, decimals: 0),
+                        ratio: guest.memRatio,
+                        color: AppTheme.brandSecondary,
+                      ),
+                    ),
+                    Expanded(
+                      child: CircularMetricGauge(
+                        label: 'Disco',
+                        valueText:
+                            PveFormatters.percent(guest.diskRatio, decimals: 0),
+                        subtitle: PveFormatters.bytes(guest.maxDisk, decimals: 0),
+                        ratio: guest.diskRatio,
+                      ),
+                    ),
+                  ],
                 ),
                 const Divider(height: 24),
                 Row(
@@ -442,14 +650,22 @@ class _GuestDetailPageState extends ConsumerState<GuestDetailPage> {
                       children: [
                         Text('Red entrada',
                             style: Theme.of(context).textTheme.labelSmall),
-                        Text(PveFormatters.bytes(guest.netIn)),
+                        const SizedBox(height: 2),
+                        Text(
+                          PveFormatters.bytes(guest.netIn),
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
                       ],
                     ),
                     Column(
                       children: [
                         Text('Red salida',
                             style: Theme.of(context).textTheme.labelSmall),
-                        Text(PveFormatters.bytes(guest.netOut)),
+                        const SizedBox(height: 2),
+                        Text(
+                          PveFormatters.bytes(guest.netOut),
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
                       ],
                     ),
                   ],
@@ -469,6 +685,262 @@ class _GuestDetailPageState extends ConsumerState<GuestDetailPage> {
     );
   }
 
+  Widget _buildStorageTab(GuestSummary guest) {
+    final configAsync = ref.watch(guestConfigProvider(_id));
+    final volumesAsync = ref.watch(guestVolumesProvider(_volumesQuery));
+
+    return Scaffold(
+      body: RefreshIndicator(
+        onRefresh: () async {
+          ref.invalidate(guestConfigProvider(_id));
+          ref.invalidate(guestVolumesProvider(_volumesQuery));
+        },
+        child: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            const SectionHeader(title: 'Discos y puntos de montaje asignados'),
+            configAsync.when(
+              loading: () => const Card(
+                child: Padding(
+                  padding: EdgeInsets.all(20),
+                  child: Center(child: CircularProgressIndicator()),
+                ),
+              ),
+              error: (err, _) => Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Text('Error al leer discos: $err'),
+                ),
+              ),
+              data: (config) {
+                if (config.disks.isEmpty) {
+                  return const Card(
+                    child: Padding(
+                      padding: EdgeInsets.all(16),
+                      child: Text('No hay discos configurados.'),
+                    ),
+                  );
+                }
+                final parsedDisks = config.disks
+                    .map((d) => ParsedGuestDisk.parse(d.key, d.value))
+                    .toList();
+
+                return Column(
+                  children: parsedDisks.map((disk) {
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Card(
+                        child: Padding(
+                          padding: const EdgeInsets.all(14),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.all(8),
+                                    decoration: BoxDecoration(
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .primary
+                                          .withAlpha(26),
+                                      borderRadius: BorderRadius.circular(10),
+                                    ),
+                                    child: Icon(
+                                      disk.isCdrom
+                                          ? Icons.album_rounded
+                                          : Icons.storage_rounded,
+                                      size: 18,
+                                      color:
+                                          Theme.of(context).colorScheme.primary,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          '${disk.key.toUpperCase()}${disk.mountPoint != null ? ' → ${disk.mountPoint}' : ''}',
+                                          style: const TextStyle(
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                        Text(
+                                          disk.storageName != null
+                                              ? 'Pool: ${disk.storageName} • ${disk.volumeRef}'
+                                              : disk.volumeRef,
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .bodySmall,
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  if (disk.sizeLabel != null)
+                                    Chip(
+                                      label: Text(disk.sizeLabel!),
+                                      visualDensity: VisualDensity.compact,
+                                    ),
+                                ],
+                              ),
+                              const SizedBox(height: 10),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 6,
+                                children: [
+                                  if (disk.resizable)
+                                    OutlinedButton.icon(
+                                      onPressed: () =>
+                                          _showResizeDiskDialog(disk),
+                                      icon: const Icon(
+                                        Icons.open_in_full_rounded,
+                                        size: 16,
+                                      ),
+                                      label: const Text('Ampliar'),
+                                    ),
+                                  if (disk.storageName != null)
+                                    FilledButton.tonalIcon(
+                                      onPressed: () =>
+                                          Navigator.of(context).push(
+                                        MaterialPageRoute(
+                                          builder: (_) => StorageContentPage(
+                                            node: _id.node,
+                                            storage: disk.storageName!,
+                                            initialVmidFilter: _id.vmid,
+                                          ),
+                                        ),
+                                      ),
+                                      icon: const Icon(
+                                        Icons.folder_open_rounded,
+                                        size: 16,
+                                      ),
+                                      label: Text('Ver pool ${disk.storageName}'),
+                                    ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                );
+              },
+            ),
+            const SizedBox(height: 16),
+            SectionHeader(
+              title: 'Volúmenes y Backups en pools del nodo',
+              trailing: TextButton.icon(
+                onPressed: _showCreateBackupDialog,
+                icon: const Icon(Icons.backup_rounded, size: 17),
+                label: const Text('Backup'),
+              ),
+            ),
+            volumesAsync.when(
+              loading: () => const Card(
+                child: Padding(
+                  padding: EdgeInsets.all(20),
+                  child: Center(child: CircularProgressIndicator()),
+                ),
+              ),
+              error: (err, _) => Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Text('Error al explorar volúmenes: $err'),
+                ),
+              ),
+              data: (volumes) {
+                if (volumes.isEmpty) {
+                  return const Card(
+                    child: Padding(
+                      padding: EdgeInsets.all(16),
+                      child: Text(
+                        'No se encontraron volúmenes o backups para este ID en los pools activos.',
+                      ),
+                    ),
+                  );
+                }
+                return Column(
+                  children: volumes.map((vol) {
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Card(
+                        child: ListTile(
+                          leading: CircleAvatar(
+                            backgroundColor: (vol.isBackup
+                                    ? AppTheme.brandSecondary
+                                    : AppTheme.brandAccent)
+                                .withAlpha(30),
+                            child: Icon(
+                              vol.isBackup
+                                  ? Icons.backup_rounded
+                                  : Icons.dns_rounded,
+                              size: 19,
+                              color: vol.isBackup
+                                  ? AppTheme.brandSecondary
+                                  : AppTheme.brandAccent,
+                            ),
+                          ),
+                          title: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  vol.shortName,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 13.5,
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              if (vol.isProtected)
+                                const Icon(
+                                  Icons.shield_rounded,
+                                  size: 16,
+                                  color: AppTheme.statusWarning,
+                                ),
+                            ],
+                          ),
+                          subtitle: Text(
+                            [
+                              vol.storage,
+                              PveFormatters.bytes(vol.size),
+                              vol.isBackup ? 'Backup' : vol.content,
+                              if (vol.ctime != null)
+                                PveFormatters.timestamp(vol.ctime),
+                            ].join(' • '),
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                          onTap: () => Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => StorageContentPage(
+                                node: _id.node,
+                                storage: vol.storage,
+                                initialVmidFilter: _id.vmid,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                );
+              },
+            ),
+            const SizedBox(height: 64),
+          ],
+        ),
+      ),
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: _showCreateBackupDialog,
+        icon: const Icon(Icons.backup_rounded),
+        label: const Text('Crear Backup'),
+      ),
+    );
+  }
+
   Widget _buildHardwareTab() {
     final configAsync = ref.watch(guestConfigProvider(_id));
     return configAsync.when(
@@ -478,11 +950,12 @@ class _GuestDetailPageState extends ConsumerState<GuestDetailPage> {
         return ListView(
           padding: const EdgeInsets.all(16),
           children: [
+            const SectionHeader(title: 'Cómputo y opciones'),
             Card(
               child: Column(
                 children: [
                   ListTile(
-                    leading: const Icon(Icons.memory),
+                    leading: const Icon(Icons.memory_rounded),
                     title: const Text('Procesador y Memoria'),
                     subtitle: Text(
                       '${config.sockets ?? 1} socket(s), ${config.cores ?? 1} núcleo(s) • '
@@ -525,41 +998,9 @@ class _GuestDetailPageState extends ConsumerState<GuestDetailPage> {
                 ],
               ),
             ),
-            const SizedBox(height: 12),
-            if (config.disks.isNotEmpty) ...[
-              Text(
-                'Discos y volúmenes',
-                style: Theme.of(context).textTheme.titleSmall,
-              ),
-              const SizedBox(height: 6),
-              Card(
-                child: Column(
-                  children: config.disks
-                      .map(
-                        (disk) => ListTile(
-                          leading: const Icon(Icons.storage_rounded),
-                          title: Text(disk.label),
-                          subtitle: Text(disk.value),
-                          trailing: disk.resizable
-                              ? IconButton(
-                                  tooltip: 'Ampliar disco',
-                                  icon: const Icon(Icons.open_in_full_rounded),
-                                  onPressed: () => _showResizeDiskDialog(disk),
-                                )
-                              : null,
-                        ),
-                      )
-                      .toList(),
-                ),
-              ),
-              const SizedBox(height: 12),
-            ],
+            const SizedBox(height: 16),
             if (config.networks.isNotEmpty) ...[
-              Text(
-                'Interfaces de red',
-                style: Theme.of(context).textTheme.titleSmall,
-              ),
-              const SizedBox(height: 6),
+              const SectionHeader(title: 'Interfaces de red'),
               Card(
                 child: Column(
                   children: config.networks
@@ -573,14 +1014,10 @@ class _GuestDetailPageState extends ConsumerState<GuestDetailPage> {
                       .toList(),
                 ),
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 16),
             ],
             if (config.otherOptions.isNotEmpty) ...[
-              Text(
-                'Otras opciones de configuración',
-                style: Theme.of(context).textTheme.titleSmall,
-              ),
-              const SizedBox(height: 6),
+              const SectionHeader(title: 'Parámetros adicionales'),
               Card(
                 child: Column(
                   children: config.otherOptions

@@ -9,6 +9,8 @@ import 'package:pve_control/core/network/pve_api_exception.dart';
 import 'package:pve_control/core/utils/formatters.dart';
 import 'package:pve_control/features/cluster/models/cluster_models.dart';
 import 'package:pve_control/features/guests/models/guest_models.dart';
+import 'package:pve_control/features/storage/models/storage_models.dart';
+import 'package:pve_control/features/terminal/data/termproxy_service.dart';
 
 class _MockAdapter implements HttpClientAdapter {
   final ResponseBody Function(RequestOptions options) handler;
@@ -226,6 +228,84 @@ void main() {
       });
       expect(point.cpuPercent, closeTo(42.0, 0.01));
       expect(point.memPercent, closeTo(50.0, 0.01));
+    });
+  });
+
+  group('TermProxyProtocol & Storage models', () {
+    test('builds valid Proxmox termproxy frames including UTF-8 byte length', () {
+      expect(
+        TermProxyProtocol.buildAuthMessage('root@pam', 'PVE:ticket+abc'),
+        'root@pam:PVE:ticket+abc\n',
+      );
+      expect(TermProxyProtocol.buildDataMessage('ls -la\n'), '0:7:ls -la\n');
+      // 'ñ' is 2 bytes in UTF-8
+      expect(TermProxyProtocol.buildDataMessage('ñ'), '0:2:ñ');
+      expect(TermProxyProtocol.buildResizeMessage(120, 40), '1:120:40:');
+
+      const server = ServerProfile(
+        id: 'srv-ws',
+        name: 'Lab',
+        host: '10.0.0.5',
+        port: 8006,
+        useHttps: true,
+        authType: PveAuthType.apiToken,
+        username: 'root',
+        tokenId: 't',
+      );
+      final target = TerminalTarget.guest(
+        node: 'pve1',
+        type: GuestType.lxc,
+        vmid: 105,
+        name: 'nginx',
+      );
+      const ticket = TermProxyTicket(
+        user: 'root@pam',
+        ticket: 'PVE:term/123',
+        port: 5900,
+        upid: 'UPID:pve1:...',
+      );
+
+      expect(target.termProxyApiPath, '/nodes/pve1/lxc/105/termproxy');
+      final url = TermProxyProtocol.buildWebSocketUrl(
+        server: server,
+        target: target,
+        ticket: ticket,
+      );
+      expect(
+        url,
+        'wss://10.0.0.5:8006/api2/json/nodes/pve1/lxc/105/vncwebsocket?port=5900&vncticket=PVE%3Aterm%2F123',
+      );
+    });
+
+    test('parses LXC/QEMU disks and storage content items accurately', () {
+      final lxcMp = ParsedGuestDisk.parse(
+        'mp0',
+        'tank-zfs:subvol-105-disk-1,mp=/mnt/media,size=120G,backup=1',
+      );
+      expect(lxcMp.storageName, 'tank-zfs');
+      expect(lxcMp.volumeRef, 'subvol-105-disk-1');
+      expect(lxcMp.mountPoint, '/mnt/media');
+      expect(lxcMp.sizeLabel, '120G');
+      expect(lxcMp.resizable, isTrue);
+
+      final cdrom = ParsedGuestDisk.parse(
+        'ide2',
+        'local:iso/ubuntu.iso,media=cdrom',
+      );
+      expect(cdrom.isCdrom, isTrue);
+      expect(cdrom.resizable, isFalse);
+
+      final item = StorageContentItem.fromJson('pve1', 'local', {
+        'volid': 'local:backup/vzdump-lxc-105-2026_12_21.tar.zst',
+        'content': 'backup',
+        'format': 'tar.zst',
+        'size': 524288000,
+        'vmid': 105,
+        'protected': 1,
+      });
+      expect(item.shortName, 'vzdump-lxc-105-2026_12_21.tar.zst');
+      expect(item.isBackup, isTrue);
+      expect(item.isProtected, isTrue);
     });
   });
 }

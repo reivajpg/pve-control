@@ -63,6 +63,16 @@ class PveApiClient {
     _cachedTicket = null;
   }
 
+  /// Returns HTTP headers (Authorization or Cookie + customHeaders) ready for
+  /// WebSocket connections such as Proxmox VE `vncwebsocket` / `termproxy`.
+  Future<Map<String, dynamic>> getWebSocketHeaders() async {
+    final auth = await _buildAuthHeaders(isMutating: false);
+    return {
+      ...server.customHeaders,
+      ...auth,
+    };
+  }
+
   /// Authenticates using username + password and optional [totpCode] / [tfaChallenge].
   ///
   /// Throws [PveApiException] with [PveErrorType.tfaRequired] and [tfaChallenge]
